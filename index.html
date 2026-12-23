@@ -18,7 +18,12 @@
   button, .btn { display:block; width:100%; padding:15px; border:0; border-radius:10px; background:var(--gold); color:#1a1408;
     font:bold 18px Georgia, serif; text-align:center; text-decoration:none; cursor:pointer; margin-top:12px; }
   button:disabled { opacity:.5; }
-  #msg { min-height:1.5em; margin-top:12px; }
+  #msg, #officeMsg { min-height:1.5em; margin-top:12px; }
+  label { display:block; margin-top:12px; color:var(--dim); font-size:15px; }
+  select, input, textarea { display:block; width:100%; margin-top:4px; padding:12px; border:1px solid #3a3024; border-radius:10px;
+    background:var(--bg); color:var(--text); font:17px Georgia, serif; }
+  textarea { min-height:110px; resize:vertical; }
+  #officeMsg a { color:var(--gold); }
   .bad { color:var(--bad); } .good { color:var(--good); }
   table { width:100%; border-collapse:collapse; font-size:15px; }
   td { padding:6px 0; border-bottom:1px solid #2e261c; } td:last-child { text-align:right; }
@@ -42,6 +47,28 @@
     <div><small>CHAIRMAN OF THE BOARD</small></div>
     <div class="big" id="chairman">…</div>
     <table id="board"></table>
+  </div>
+
+  <div class="card" id="officeCard">
+    <div><small>EXECUTIVE OFFICE</small></div>
+    <div id="officeInfo">The Chairman can mint. Kiko can proclaim.</div>
+    <button id="connectBtn" hidden>Connect wallet</button>
+    <a id="officeOpenWallet" class="btn" hidden>Open in Coinbase Wallet</a>
+
+    <form id="mintForm" hidden>
+      <label>Mint KIKO to <select id="mintTo"></select></label>
+      <label>Whole coins <input id="mintAmount" inputmode="numeric" autocomplete="off" placeholder="1,000,000"></label>
+      <small id="mintHint"></small>
+      <button id="mintBtn">Mint</button>
+    </form>
+
+    <form id="proclaimForm" hidden>
+      <label>Your proclamation <textarea id="proclaimText" maxlength="280"></textarea></label>
+      <small>Public and permanent. It can't be edited or deleted.</small>
+      <button id="proclaimBtn">Proclaim</button>
+    </form>
+
+    <div id="officeMsg" aria-live="polite"></div>
   </div>
 </main>
 
@@ -72,6 +99,9 @@ const ABI = [
   "function memberCount() view returns (uint256)",
   "function balanceOf(address) view returns (uint256)",
   "function isMember(address) view returns (bool)",
+  "function mintableToday() view returns (uint256)",
+  "function mint(address to, uint256 wholeCoins)",
+  "function proclaim(string message)",
 ];
 const ERRORS = {
   NotFamily: "This wallet isn't on the KikoCoin family list.",
@@ -82,6 +112,10 @@ const ERRORS = {
   BadClaimSignature: "This code doesn't match the cache.",
   RewardsCapReached: "The reward treasury is empty.",
   SupplyCapReached: "KikoCoin has hit its supply cap.",
+  OnlyTheChairman: "Only the Chairman can mint, and that isn't this wallet anymore.",
+  NoSelfDealing: "The Chairman can't mint to themselves.",
+  DailyLimitReached: "That's more than the Chairman's seat can still mint today.",
+  OnlyTheFounder: "Only Kiko may proclaim.",
 };
 
 const $ = id => document.getElementById(id);
@@ -89,7 +123,34 @@ const read = new ethers.Contract(CONTRACT, ABI, new ethers.JsonRpcProvider(RPC))
 const fmt = v => Number(ethers.formatEther(v)).toLocaleString(undefined, { maximumFractionDigits: 0 });
 const short = a => a.slice(0, 6) + "…" + a.slice(-4);
 const nameOf = a => NAMES[a.toLowerCase()] || NAMES[a] || short(a);
-const say = (t, cls = "") => { $("msg").className = cls; $("msg").textContent = t; };
+const sayIn = (id, t, cls = "") => { $(id).className = cls; $(id).textContent = t; };
+const say = (t, cls) => sayIn("msg", t, cls);
+const sayOffice = (t, cls) => sayIn("officeMsg", t, cls);
+const walletLink = () => "https://go.cb-w.com/dapp?cb_url=" + encodeURIComponent(location.href);
+
+// Connect the wallet, move it to the right network, and return its signer.
+async function connect(say) {
+  say("Connecting wallet…");
+  const provider = new ethers.BrowserProvider(window.ethereum);
+  await provider.send("eth_requestAccounts", []);
+  if ((await provider.getNetwork()).chainId !== BigInt(CHAIN_ID)) {
+    say("Switching to Base…");
+    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x" + CHAIN_ID.toString(16) }] });
+  }
+  return (new ethers.BrowserProvider(window.ethereum)).getSigner();
+}
+
+function errorText(e) {
+  let msg = e.shortMessage || e.message || "Something went wrong.";
+  try {
+    const data = e.data || e.info?.error?.data || e.error?.data;
+    const parsed = new ethers.Interface(Object.keys(ERRORS).map(n => `error ${n}()`)).parseError(data);
+    if (parsed) msg = ERRORS[parsed.name];
+  } catch {}
+  if (/insufficient funds/i.test(msg)) msg = "Your wallet needs a little ETH on Base to pay the fee.";
+  if (/rejected|denied/i.test(msg)) msg = "Cancelled.";
+  return msg;
+}
 
 const keyHex = new URLSearchParams(location.hash.slice(1)).get("k");
 const cacheWallet = keyHex ? new ethers.Wallet(keyHex) : null;
@@ -123,7 +184,7 @@ async function loadCache() {
     $("claimBtn").hidden = false;
   } else {
     $("openWallet").hidden = false;
-    $("openWallet").href = "https://go.cb-w.com/dapp?cb_url=" + encodeURIComponent(location.href);
+    $("openWallet").href = walletLink();
     say("Open this page in Coinbase Wallet to claim.");
   }
 }
@@ -131,15 +192,7 @@ async function loadCache() {
 async function claim() {
   $("claimBtn").disabled = true;
   try {
-    say("Connecting wallet…");
-    const provider = new ethers.BrowserProvider(window.ethereum);
-    await provider.send("eth_requestAccounts", []);
-    const hexId = "0x" + CHAIN_ID.toString(16);
-    if ((await provider.getNetwork()).chainId !== BigInt(CHAIN_ID)) {
-      say("Switching to Base…");
-      await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: hexId }] });
-    }
-    const signer = await (new ethers.BrowserProvider(window.ethereum)).getSigner();
+    const signer = await connect(say);
     const me = await signer.getAddress();
     const hash = ethers.solidityPackedKeccak256(
       ["string", "address", "uint256", "address"],
@@ -152,20 +205,120 @@ async function claim() {
     await tx.wait();
     say("Claimed! The coins are yours.", "good");
     $("claimBtn").hidden = true;
-    loadCache(); loadBoard();
+    loadCache(); loadBoard(); if (me_) loadOffice();
   } catch (e) {
-    let msg = e.shortMessage || e.message || "Something went wrong.";
-    try {
-      const data = e.data || e.info?.error?.data || e.error?.data;
-      const parsed = new ethers.Interface(Object.keys(ERRORS).map(n => `error ${n}()`)).parseError(data);
-      if (parsed) msg = ERRORS[parsed.name];
-    } catch {}
-    if (/insufficient funds/i.test(msg)) msg = "Your wallet needs a little ETH on Base to pay the fee.";
-    if (/rejected|denied/i.test(msg)) msg = "Cancelled.";
-    say(msg, "bad");
+    say(errorText(e), "bad");
     $("claimBtn").disabled = false;
   }
 }
+
+// ---- Executive office: Chairman mints, Kiko proclaims ----------------------
+let me_ = null;                                  // connected wallet, once known
+let office = null;                               // { left, balances } while the mint form is showing
+
+async function loadOffice() {
+  const [chair, founder, left, count] = await Promise.all([read.chairman(), read.founder(), read.mintableToday(), read.memberCount()]);
+  const isChair = me_ === chair, isFounder = me_ === founder;
+  $("connectBtn").hidden = true;
+  $("mintForm").hidden = !isChair;
+  $("proclaimForm").hidden = !isFounder;
+  $("officeInfo").textContent = `Connected as ${nameOf(me_)}. ` +
+    (isChair ? "You hold the Chairman's seat." : isFounder ? "The floor is yours, Founder."
+      : "Only the Chairman can mint, and only Kiko can proclaim.");
+  office = null;
+  if (!isChair) return;
+  const members = await Promise.all([...Array(Number(count)).keys()].map(i => read.members(i)));
+  const family = [founder, ...members];
+  const balances = Object.fromEntries(await Promise.all(family.map(async a => [a, await read.balanceOf(a)])));
+  const picked = $("mintTo").value;
+  $("mintTo").replaceChildren(...family.filter(a => a !== me_).map(a => new Option(nameOf(a), a, false, a === picked)));
+  office = { left, balances, founder };
+  mintHint();
+}
+
+// "1,000,000" -> 1000000n, or null if it isn't a whole number above zero.
+function mintAmount() {
+  const t = $("mintAmount").value.replace(/[,\s]/g, "");
+  return /^\d+$/.test(t) && BigInt(t) > 0n ? BigInt(t) : null;
+}
+
+function mintHint() {
+  if (!office) return;
+  const to = $("mintTo").value, n = mintAmount();
+  let t = `${office.left.toLocaleString()} KIKO left to mint today. Resets at midnight UTC.`;
+  if (n && n <= office.left && to !== office.founder && office.balances[to] + n * 10n ** 18n > office.balances[me_])
+    t += ` ⚠️ This would make ${nameOf(to)} the new Chairman.`;
+  $("mintHint").textContent = t;
+}
+
+// Shared by both forms: connect, send, wait, report, refresh.
+async function officeSend(btn, send, done) {
+  $(btn).disabled = true;
+  try {
+    const signer = await connect(sayOffice);
+    const now = await signer.getAddress();
+    if (now !== me_) { me_ = now; await loadOffice(); throw new Error("Your wallet changed. Check the form and try again."); }
+    sayOffice("Approve the transaction in your wallet…");
+    const tx = await send(new ethers.Contract(CONTRACT, ABI, signer));
+    sayOffice("Sending…");
+    await tx.wait();
+    done();
+    const a = document.createElement("a");
+    a.href = `https://${CHAIN_ID === 8453 ? "" : "sepolia."}basescan.org/tx/${tx.hash}`;
+    a.target = "_blank"; a.rel = "noopener"; a.textContent = "View it on Basescan";
+    $("officeMsg").append(" ", a);
+    loadBoard(); loadOffice().catch(() => {});
+  } catch (e) { sayOffice(errorText(e), "bad"); }
+  $(btn).disabled = false;
+}
+
+$("mintForm").onsubmit = ev => {
+  ev.preventDefault();
+  const to = $("mintTo").value, n = mintAmount();
+  if (!office) return;
+  if (!n) return sayOffice("Enter a whole number of coins.", "bad");
+  if (n > office.left) return sayOffice(ERRORS.DailyLimitReached, "bad");
+  officeSend("mintBtn", k => k.mint(to, n), () => {
+    sayOffice(`Minted ${n.toLocaleString()} KIKO to ${nameOf(to)}.`, "good");
+    $("mintAmount").value = "";
+  });
+};
+$("mintTo").onchange = $("mintAmount").oninput = () => { sayOffice(""); mintHint(); };
+$("proclaimText").oninput = () => sayOffice("");
+
+$("proclaimForm").onsubmit = ev => {
+  ev.preventDefault();
+  const text = $("proclaimText").value.trim();
+  if (!text) return sayOffice("A proclamation needs words.", "bad");
+  officeSend("proclaimBtn", k => k.proclaim(text), () => {
+    sayOffice("So it is proclaimed.", "good");
+    $("proclaimText").value = "";
+  });
+};
+
+$("connectBtn").onclick = async () => {
+  $("connectBtn").disabled = true;
+  try {
+    me_ = await (await connect(sayOffice)).getAddress();
+    await loadOffice();
+    sayOffice("");
+  } catch (e) { sayOffice(errorText(e), "bad"); }
+  $("connectBtn").disabled = false;
+};
+if (window.ethereum) {
+  $("connectBtn").hidden = false;
+  window.ethereum.on?.("accountsChanged", accts => {
+    if (!me_) return;
+    if (!accts.length) { location.reload(); return; }
+    me_ = ethers.getAddress(accts[0]);
+    sayOffice("");
+    loadOffice().catch(() => {});
+  });
+} else {
+  $("officeOpenWallet").hidden = false;
+  $("officeOpenWallet").href = walletLink();
+}
+// ---------------------------------------------------------------------------
 
 $("claimBtn").onclick = claim;
 loadCache().catch(() => { $("cacheInfo").textContent = "Couldn't reach the KikoCoin contract."; });
