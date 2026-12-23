@@ -47,7 +47,7 @@
 
 <script>
 // ---- Fill these in after deploying ----------------------------------------
-const CONTRACT = "0x2179bc04433aB2A726C2f6Ad30764f466D767Ead";
+const CONTRACT = "0xf903C5eC614274fdc0D46201B45F2B2323BE4092";
 const CHAIN_ID = 84532;                          // 84532 = Base Sepolia, 8453 = Base mainnet
 const RPC = CHAIN_ID === 8453 ? "https://mainnet.base.org" : "https://sepolia.base.org";
 // Wallet address -> name shown on the leaderboard
@@ -68,6 +68,7 @@ const ABI = [
   "function chairman() view returns (address)",
   "function founder() view returns (address)",
   "function members(uint256) view returns (address)",
+  "function memberCount() view returns (uint256)",
   "function balanceOf(address) view returns (uint256)",
   "function isMember(address) view returns (bool)",
 ];
@@ -95,8 +96,8 @@ const cacheWallet = keyHex ? new ethers.Wallet(keyHex) : null;
 async function loadBoard() {
   try {
     const [chair, founder] = await Promise.all([read.chairman(), read.founder()]);
-    const members = [];
-    for (let i = 0; i < 6; i++) { try { members.push(await read.members(i)); } catch { break; } }
+    const count = Number(await read.memberCount());
+    const members = await Promise.all([...Array(count).keys()].map(i => read.members(i)));
     const rows = await Promise.all([founder, ...members].map(async a => [a, await read.balanceOf(a)]));
     const founderRow = rows.shift();
     rows.sort((x, y) => (y[1] > x[1] ? 1 : -1));
