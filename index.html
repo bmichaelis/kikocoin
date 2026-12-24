@@ -140,6 +140,17 @@ async function connect(say) {
   return (new ethers.BrowserProvider(window.ethereum)).getSigner();
 }
 
+const wrongWallet = a => `This wallet (${short(a)}) isn't on the KikoCoin family list. ` +
+  "In your wallet app, switch to the wallet you imported with the 12 words on your card, then try again.";
+
+// Dry-run through our own RPC first: some wallets hide the reason a call would fail.
+async function preflight(me, method, args) {
+  const [member, founder] = await Promise.all([read.isMember(me), read.founder()]);
+  if (!member && me !== founder) throw new Error(wrongWallet(me));
+  try { await read[method].staticCall(...args, { from: me }); }
+  catch (e) { if (e.data) throw e; }             // no reason given: let the wallet try
+}
+
 function errorText(e) {
   let msg = e.shortMessage || e.message || "Something went wrong.";
   try {
@@ -147,6 +158,7 @@ function errorText(e) {
     const parsed = new ethers.Interface(Object.keys(ERRORS).map(n => `error ${n}()`)).parseError(data);
     if (parsed) msg = ERRORS[parsed.name];
   } catch {}
+  if (/missing revert data/i.test(msg)) msg = "The contract refused this, and your wallet didn't say why. Refresh the page and try again.";
   if (/insufficient funds/i.test(msg)) msg = "Your wallet needs a little ETH on Base to pay the fee.";
   if (/rejected|denied/i.test(msg)) msg = "Cancelled.";
   return msg;
@@ -198,6 +210,7 @@ async function claim() {
       ["string", "address", "uint256", "address"],
       ["KikoCoin cache claim", CONTRACT, CHAIN_ID, me]);
     const sig = await cacheWallet.signMessage(ethers.getBytes(hash));
+    await preflight(me, "claim", [cacheWallet.address, sig]);
     const k = new ethers.Contract(CONTRACT, ABI, signer);
     say("Approve the transaction in your wallet…");
     const tx = await k.claim(cacheWallet.address, sig);
@@ -222,16 +235,17 @@ async function loadOffice() {
   $("connectBtn").hidden = true;
   $("mintForm").hidden = !isChair;
   $("proclaimForm").hidden = !isFounder;
-  $("officeInfo").textContent = `Connected as ${nameOf(me_)}. ` +
+  const family = me_ === founder || await read.isMember(me_);
+  $("officeInfo").textContent = !family ? wrongWallet(me_) : `Connected as ${nameOf(me_)}. ` +
     (isChair ? "You hold the Chairman's seat." : isFounder ? "The floor is yours, Founder."
       : "Only the Chairman can mint, and only Kiko can proclaim.");
   office = null;
   if (!isChair) return;
   const members = await Promise.all([...Array(Number(count)).keys()].map(i => read.members(i)));
-  const family = [founder, ...members];
-  const balances = Object.fromEntries(await Promise.all(family.map(async a => [a, await read.balanceOf(a)])));
+  const everyone = [founder, ...members];
+  const balances = Object.fromEntries(await Promise.all(everyone.map(async a => [a, await read.balanceOf(a)])));
   const picked = $("mintTo").value;
-  $("mintTo").replaceChildren(...family.filter(a => a !== me_).map(a => new Option(nameOf(a), a, false, a === picked)));
+  $("mintTo").replaceChildren(...everyone.filter(a => a !== me_).map(a => new Option(nameOf(a), a, false, a === picked)));
   office = { left, balances, founder };
   mintHint();
 }
@@ -252,14 +266,15 @@ function mintHint() {
 }
 
 // Shared by both forms: connect, send, wait, report, refresh.
-async function officeSend(btn, send, done) {
+async function officeSend(btn, method, args, done) {
   $(btn).disabled = true;
   try {
     const signer = await connect(sayOffice);
     const now = await signer.getAddress();
     if (now !== me_) { me_ = now; await loadOffice(); throw new Error("Your wallet changed. Check the form and try again."); }
+    await preflight(now, method, args);
     sayOffice("Approve the transaction in your wallet…");
-    const tx = await send(new ethers.Contract(CONTRACT, ABI, signer));
+    const tx = await new ethers.Contract(CONTRACT, ABI, signer)[method](...args);
     sayOffice("Sending…");
     await tx.wait();
     done();
@@ -278,7 +293,7 @@ $("mintForm").onsubmit = ev => {
   if (!office) return;
   if (!n) return sayOffice("Enter a whole number of coins.", "bad");
   if (n > office.left) return sayOffice(ERRORS.DailyLimitReached, "bad");
-  officeSend("mintBtn", k => k.mint(to, n), () => {
+  officeSend("mintBtn", "mint", [to, n], () => {
     sayOffice(`Minted ${n.toLocaleString()} KIKO to ${nameOf(to)}.`, "good");
     $("mintAmount").value = "";
   });
@@ -290,7 +305,7 @@ $("proclaimForm").onsubmit = ev => {
   ev.preventDefault();
   const text = $("proclaimText").value.trim();
   if (!text) return sayOffice("A proclamation needs words.", "bad");
-  officeSend("proclaimBtn", k => k.proclaim(text), () => {
+  officeSend("proclaimBtn", "proclaim", [text], () => {
     sayOffice("So it is proclaimed.", "good");
     $("proclaimText").value = "";
   });
