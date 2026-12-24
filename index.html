@@ -18,11 +18,12 @@
   button, .btn { display:block; width:100%; padding:15px; border:0; border-radius:10px; background:var(--gold); color:#1a1408;
     font:bold 18px Georgia, serif; text-align:center; text-decoration:none; cursor:pointer; margin-top:12px; }
   button:disabled { opacity:.5; }
-  #msg, #officeMsg { min-height:1.5em; margin-top:12px; }
+  #msg, #officeMsg, #watchMsg { min-height:1.5em; margin-top:12px; }
   label { display:block; margin-top:12px; color:var(--dim); font-size:15px; }
   select, input, textarea { display:block; width:100%; margin-top:4px; padding:12px; border:1px solid #3a3024; border-radius:10px;
     background:var(--bg); color:var(--text); font:17px Georgia, serif; }
   textarea { min-height:110px; resize:vertical; }
+  #tokenAddr { color:var(--text); word-break:break-all; user-select:all; -webkit-user-select:all; }
   #officeMsg a { color:var(--gold); }
   .bad { color:var(--bad); } .good { color:var(--good); }
   table { width:100%; border-collapse:collapse; font-size:15px; }
@@ -69,6 +70,15 @@
     </form>
 
     <div id="officeMsg" aria-live="polite"></div>
+  </div>
+
+  <div class="card">
+    <div><small>DON'T SEE KIKO IN YOUR WALLET APP?</small></div>
+    <div>Your coins are safe. The app just may not list them yet.</div>
+    <button id="watchBtn" hidden>Add KIKO to my wallet</button>
+    <div id="watchMsg" aria-live="polite"></div>
+    <small>To add it by hand, choose the Base network and this contract address:<br>
+      <span id="tokenAddr"></span><br>Symbol KIKO, 18 decimals.</small>
   </div>
 </main>
 
@@ -334,6 +344,27 @@ if (window.ethereum) {
   $("officeOpenWallet").href = walletLink();
 }
 // ---------------------------------------------------------------------------
+
+// Ask the wallet app to list KIKO among its coins. Changes nothing on-chain.
+$("tokenAddr").textContent = CONTRACT;
+$("watchBtn").hidden = !window.ethereum;
+$("watchBtn").onclick = async () => {
+  const say = (t, cls) => sayIn("watchMsg", t, cls);
+  $("watchBtn").disabled = true;
+  try {
+    const me = await (await connect(say)).getAddress();
+    const balance = await read.balanceOf(me);
+    say("Approve adding KIKO in your wallet…");
+    const added = await window.ethereum.request({ method: "wallet_watchAsset",
+      params: { type: "ERC20", options: { address: CONTRACT, symbol: "KIKO", decimals: 18 } } });
+    if (added === false) say("KIKO wasn't added.", "bad");
+    else say(`Your wallet accepted KIKO. ${nameOf(me)} holds ${fmt(balance)}. If it isn't listed yet, close and reopen the app.`, "good");
+  } catch (e) {
+    const cancelled = e.code === 4001 || /rejected|denied/i.test(e.message || "");
+    say(cancelled ? "Cancelled." : "This wallet app can't add it from here. Use the details below instead.", "bad");
+  }
+  $("watchBtn").disabled = false;
+};
 
 $("claimBtn").onclick = claim;
 loadCache().catch(() => { $("cacheInfo").textContent = "Couldn't reach the KikoCoin contract."; });
